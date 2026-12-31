@@ -1,153 +1,123 @@
-# Academic variables and public/private university status
+# Academic Characteristics of Public and Private Universities
 
-This repository contains **my individual contribution** to a group **ST494
-Statistical Learning** coursework project: *Relating Academic Variables to the
-Public-Private Indicator* and **Appendices A–E**. Only notebook cells 0–31 were
-used; no teammate implementation from cells 32 onward or student IDs are included.
+## Overview
 
-The analysis demonstrates **feature engineering with missing data**, **random
-forest variable selection**, **OOB hyperparameter optimization**, and **univariate
-and bivariate kernel density estimation**. It relates SAT/ACT summaries,
-admissions, high-school standing and graduation rates to university type.
+This project investigates whether academic characteristics can distinguish public and private universities in the United States, using random forest classification and nonparametric density estimation.
 
-## Statistical findings
+The analysis focuses on three research questions:
 
-**Original coursework:** feature engineering combined incomplete SAT/ACT summaries;
-random forest importance and correlations motivated a five-feature model; KDEs
-explored differences between public and private schools.
-**Later corrected analysis:** this repository first reproduces that contribution,
-then repairs its preprocessing, comparison design and KDE calculations. Corrected
-findings below are a subsequent reanalysis, not results claimed in the original submission.
+- Which academic and admissions characteristics are most informative in distinguishing public and private institutions?
+- Does feature reduction improve classification performance?
+- How do the marginal and joint distributions of academic characteristics differ between institution types?
 
-Graduation rate is the strongest overall permutation-importance feature in both
-corrected forests. Its private-school density is shifted toward higher rates,
-although the distributions overlap substantially. This describes the historical
-complete-case training sample; it does not establish an institutional-type effect.
+This repository is based upon my individual contribution to an ST494 Statistical Learning group project at Wilfrid Laurier Univesity, the analysis was subsequently extended to improve its experimental design and reproducibility.
 
-![Corrected graduation-rate densities for public and private training schools](results/figures/corrected-density-2.png)
+## Data and Feature Engineering
 
-The graduation-rate/top-of-class surface separates regions of the **joint
-distributions**: public density is higher around lower graduation rates, while
-private density is higher around higher rates and intermediate-to-high shares
-of students from the top quarter of their high-school class. A joint-density
-contrast is not a conditional or causal effect of either variable.
+The dataset contains 1,302 US universities and was obtained from the Carnegie Mellon University statistical data archive.
 
-![Corrected private-minus-public joint density for high-school standing and graduation rate](results/figures/corrected-bivariate-1.png)
+Missing SAT and ACT observations motivated the construction of standardized composite test-score measures, allowing information from both examinations to be incorporated into a common feature set.
 
-The test-range/acceptance surface shows that the relationship is not a simple
-ranking of academic selectivity: near a test-range proxy of two, private density
-is higher around acceptance proportions near 0.85, while public density is higher
-around 0.6. **Higher acceptance proportion means less selective admissions.**
-The range is a constructed SAT/ACT proxy, not a measured combined-score IQR.
+The engineered predictors include:
 
-![Corrected private-minus-public joint density for test-range proxy and acceptance proportion](results/figures/corrected-bivariate-8.png)
+- Standardized composite test scores.
+- Standardized first and third quartile test-score proxies.
+- Interquartile test-score range proxy.
+- Admission acceptance proportion.
+- Enrollment yield.
+- Percentage of incoming students from the top 10% and 25% of their high school class.
+- Graduation rate.
 
-All plots above use only the 540 corrected training schools. Red indicates
-higher private density, blue higher public density, and white approximately zero.
-These are class-conditional density differences, not posterior probabilities or
-formal evidence of interactions. Gaussian boundary bias remains, including
-smoothing beyond the possible range of percentages. The 676-school complete-case
-cohort includes 215/470 public and 461/832 private schools in the source, so
-missingness-related selection also limits generalization.
+## Methodology
 
-## Original versus corrected model comparison
+### Random Forest Classification
 
-The original CMU data were recovered from an Internet Archive snapshot and
-verified before corrections. Both original errors, OOB-search vectors and all
-56 saved importance entries reproduce to their displayed precision.
+Two random forest models were investigated: a full model containing nine academic predictors and a reduced model containing five.
 
-| Analysis | Training schools | Test schools | Selected mtry | Test errors |
-| --- | ---: | ---: | ---: | ---: |
-| Original full, nine features | 540 | 135 | 4 | 29/135 = **21.48%** |
-| Original reduced, five features | 695 | 174 | 3 | 34/174 = **19.54%** |
-| Corrected full | 540 | 136 | 2 | 27/136 = **19.85%** |
-| Corrected reduced | 540 | 136 | 2 | 30/136 = **22.06%** |
+Variable importance, predictor correlations and data availability informed feature selection. The number of candidate predictors at each split (`mtry`) was selected by minimizing out-of-bag classification error.
 
-The original errors used different samples. Corrected models share training
-schools and one test set (48 public, 88 private). Their 95% binomial error
-intervals are 13.51–27.55% / 15.41–29.97%; the majority-class baseline is 35.29%.
-The paired exact comparison gives p = 0.629: **the claim that feature reduction
-improves performance is not supported by this comparison.**
+The corrected experiment evaluates both models on an identical held-out sample, with preprocessing and hyperparameter optimization restricted to the training data.
 
-The corrected test set is excluded from scaling, tuning, importance and KDEs.
-The dataset and reduced feature set were already studied in the coursework,
-so this is not external validation. Changes from original to corrected results
-combine several fixes and a changed split, not the isolated effect of one fix.
+### Kernel Density Estimation
 
-## Reproduce
+Univariate kernel density estimates were constructed to examine differences in individual predictors between public and private universities.
 
-The publication consists of `README.md`, `analysis.Rmd`, `.gitignore`,
-`data/README.md` and `results/figures/`. No helper scripts are needed.
+Bivariate kernel density estimates were subsequently evaluated on common grids with shared bandwidths to investigate differences in joint distributions.
 
-1. Obtain `data/usnews.data` using the archived source and checksum in
-   [data/README.md](data/README.md). The raw data are not redistributed; the archived notice does not grant general
-   redistribution rights. Review its terms before obtaining a copy.
-2. Use R and Pandoc (bundled with RStudio). From the project root:
+The resulting density contrast is defined as the estimated private-school density minus the estimated public-school density.
+
+## Results
+
+### Model Comparison
+
+| Model | Training Size | Test Size | Selected mtry | Test Error |
+|---|---:|---:|---:|---:|
+| Original full model | 540 | 135 | 4 | 21.48% |
+| Original reduced model | 695 | 174 | 3 | 19.54% |
+| Corrected full model | 540 | 136 | 2 | 19.85% |
+| Corrected reduced model | 540 | 136 | 2 | 22.06% |
+
+The original analysis suggested that feature reduction improved classification performance. However, when both models were evaluated on identical observations, this improvement did not persist.
+
+A paired exact comparison yielded a p-value of 0.629, providing insufficient evidence of a difference in classification error.
+
+Both corrected models outperformed the majority-class baseline error of 35.29%.
+
+### Graduation Rate
+
+Graduation rate was the strongest predictor according to permutation importance in both corrected random forest models. Private universities exhibited a distribution shifted toward higher graduation rates, although considerable overlap remained between the two classes.
+
+![Graduation rate density](results/figures/corrected-density-2.png)
+
+### Joint Distribution of Academic Characteristics
+
+Bivariate density estimation reveals differences in the joint distribution of graduation rates and incoming students' high school academic standing.
+
+Higher graduation rates combined with intermediate-to-high proportions of students from the top quarter of their high school class exhibited greater private-school density.
+
+![Graduation rate and academic standing](results/figures/corrected-bivariate-1.png)
+
+The relationship between test-score dispersion and admission acceptance proportions also varies across institution types.
+
+![Test score range and acceptance proportion](results/figures/corrected-bivariate-8.png)
+
+Red regions indicate higher private-school density, while blue regions indicate higher public-school density.
+
+## Methodological Refinements
+
+The original coursework results were reproduced before conducting the revised analysis.
+
+Subsequent refinements included training-only preprocessing, consistent held-out samples, improved missing-value handling and common evaluation grids for bivariate density estimation.
+
+The revised model comparison illustrates the importance of controlling evaluation samples when assessing the effect of feature selection.
+
+## Limitations
+
+- Complete-case selection may limit generalization to the full university population.
+- Composite SAT/ACT quartiles are constructed proxies rather than observed combined-score quartiles.
+- Kernel density contrasts describe class-conditional distributions rather than causal relationships or posterior classification probabilities.
+- The analysis uses a single held-out split of a previously explored historical dataset.
+
+## Reproduction
+
+Obtain the original dataset using the instructions in [data/README.md](data/README.md).
+
+Install the required R packages:
 
 ```r
 install.packages(c("MASS", "dplyr", "randomForest", "knitr", "rmarkdown"))
+```
+
+With R and Pandoc installed, render the analysis from the project directory:
+
+```r
 rmarkdown::render("analysis.Rmd")
 ```
 
-The Rmd first runs the unchanged historical methodology, then the corrected
-analysis, and includes importance tables, OOB results, confusion matrices,
-uncertainty, data-quality diagnostics and `sessionInfo()`. Run it in order.
-Original split/tuning seeds 2020/9 are preserved. Corrected final forests use an
-explicit seed 9, 500 trees, and OOB searches over all available `mtry` values;
-lowest `mtry` breaks a tie. Packages are not installed during rendering.
+The R Markdown document reproduces both the original coursework analysis and the corrected experiment, including model evaluation, variable importance, hyperparameter selection and density estimation.
 
-Verified with R 4.6.1, MASS 7.3-65, dplyr 1.2.1, randomForest 4.7-1.2,
-knitr 1.52 and rmarkdown 2.32. Different RNG/package versions may change results. A clean source-only project
-copy, supplied separately with the checksum-verified input, was rendered in a
-fresh `Rscript --vanilla` process with these installed dependencies. It reproduced
-all four error counts and regenerated all 30 figures without original group
-files, cached outputs or verification code inside the project copy.
+All four reported classification errors and the associated figures were reproduced in a clean project copy. The verified R environment and package versions are documented in the analysis.
 
-## Corrections and remaining limitations
+## Technologies
 
-All six approved corrections are implemented in the corrected section:
-
-| Issue | Implemented change |
-| --- | --- |
-| Summed SAT/ACT scores | Average available standardized scores; keep NA when neither is observed. |
-| Separate KDE grids | Shared 100×100 evaluation grids, shared bandwidth vectors, symmetric color keys. |
-| Lost first observation | Import with `header = FALSE`; restore Alaska Pacific University. |
-| Nested missingness checks | Convert `*` first, compare missingness masks, and require paired quartile endpoints. Also remove the ACT-column typo. |
-| Pre-split standardization | Estimate means/SDs only from the 540 training schools. |
-| Different evaluation samples | Freeze the common 676-school eligible cohort and split once; fit both models on the same 540 schools and evaluate on the same 136. |
-
-The original import has 1,301 rows; corrected import has 1,302. The archive agrees
-with all 120 visible raw sample values, displayed engineered values, six saved
-missingness counts, SAT/ACT correlations, the 675-school original full cohort,
-both OOB-search vectors and all 56 importance entries. See the data README for
-the exact checks and provenance. All five corrected quartile checks pass.
-
-SAT marginal-quartile sums remain **proxies**, not actual combined-score
-quartiles. Three raw enrollment yields exceed one and one graduation rate
-exceeds 100%; these are flagged and retained, not silently capped. Complete-case
-selection limits generalization; the Rmd reports eligibility by class. Importance
-is not significance, correlated features can share importance, and single-split
-intervals do not capture selection variability. Acceptance proportion measures
-inverse selectivity; enrollment yield is only a proxy for desirability.
-
-## Figures, appendices and publication scope
-
-Commit only the **15 corrected PNGs** in `results/figures/` (five univariate,
-ten bivariate). The original 15 plots are regenerated by the Rmd as ignored
-`reproduced-*` files; their heatmaps preserve the different-grid defect solely
-for auditing. No invalid historical heatmap is displayed in this README.
-
-Corrected univariate KDEs use pooled Sheather–Jones bandwidths. Bivariate KDEs
-share 100×100 grids and diagonal normal-reference bandwidths based on robust
-pooled scales and the smaller class sample size. Bandwidth sensitivity checks
-retain 95.7–99.8% sign agreement in the defined non-negligible-difference region.
-These checks assess smoothing sensitivity, not inferential significance.
-
-Appendix A is the original importance table; B the five densities; C, D and E
-are bivariate pairs 8, 1 and 2. All corresponding code remains in `analysis.Rmd`.
-
-The original notebook/PDF, private backups, teammate code, student IDs, raw or
-converted data, verification tools, caches and rendered HTML are excluded.
-Dataset provenance and the restrictive source notice are documented in
-[data/README.md](data/README.md); no data redistribution permission is claimed.
-No Git repository has been initialized and nothing has been published.
+R · randomForest · MASS · dplyr · R Markdown
