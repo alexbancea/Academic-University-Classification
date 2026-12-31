@@ -1,0 +1,25 @@
+# Private group originals and local verification material
+/private_originals/
+/.verification/
+/*.ipynb
+/*.pdf
+# Local source data; obtain separately
+/data/*
+!/data/README.md
+# Generated render and R session files
+/analysis.html
+/analysis_files/
+/analysis_cache/
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+/analysis.knit.md
+/analysis.utf8.md
+
+# Historical plots are reproducible audit outputs, not publication figures.
+/results/figures/reproduced-*.png
+# OS metadata
+.DS_Store
+Thumbs.db

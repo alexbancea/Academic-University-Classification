@@ -1,0 +1,807 @@
+---
+title: "Relating Academic Variables to the Public–Private Indicator"
+subtitle: "ST494 individual contribution — reproduced baseline and corrected analysis"
+output: html_document
+params:
+  data_file: "data/usnews.data"
+---
+
+This repository contains my individual contribution to a group ST494 Statistical
+Learning coursework project: the section **Relating Academic Variables to the
+Public-Private Indicator** and Appendices A–E. Teammates' implementations are
+excluded. This document extracts notebook cells 0–31 only.
+
+The goal was to relate academic characteristics to public/private status through
+feature engineering with missing data, random forest variable selection and OOB
+hyperparameter optimization, followed by univariate and bivariate kernel density
+estimation. Explanations below are paraphrased from my section of the group report.
+
+**Reproduction first, corrections second.** The first part deliberately preserves
+the historical methodology and its defects. The corrected comparison follows
+separately; its test set is excluded from preprocessing, tuning and KDE plots.
+The original data were recovered from an archived CMU snapshot on 2026-12-31.
+
+```{r setup, error=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE, error = FALSE,
+                      fig.path = "results/figures/reproduced-",
+                      dev = "png", fig.width = 7, fig.height = 5)
+library(MASS)
+library(dplyr)
+library(randomForest)
+if (!file.exists(params$data_file)) {
+  stop("Source data missing. Obtain the archived usnews.data as described in data/README.md.")
+}
+```
+
+## Source data and missingness
+
+The original import uses `read.csv()`'s default `header = TRUE`, followed by
+manual column names. The saved cell-2 output confirms that Alaska Pacific University (FICE 1061)
+was consumed as the header. This first-observation loss is retained for reproduction. Missing values are encoded as `*`.
+
+```{r import}
+us <- read.csv(params$data_file, sep = ",")
+colnames(us) <- c("FICE (Federal ID number)","College name","State (postal code)","Public.private.indicator", "Average.Math.SAT.score", "Average.Verbal.SAT.score","Average Combined SAT score", "Average.ACT.score","First quartile - Math SAT","Third quartile - Math SAT","First quartile - Verbal SAT","Third quartile - Verbal SAT","First quartile - ACT","Third quartile - ACT", "Number.of.applications.received", "Number.of.applicants.accepted", "Number.of.new.students.enrolled", "Pct..new.students.from.top.10..of.H.S..class", "Pct..new.students.from.top.25..of.H.S..class", "Number.of.full.time.undergraduates", "Number.of.part.time.undergraduates", "In.state.tuition", "Out.of.state.tuition", "Room.and.board.costs", "Room costs","Board costs","Additional fees","Estimated book costs","Estimated personal spending","Pct..of.faculty.with.Ph.D.s", "Pct. of faculty with terminal degree","Student/faculty ratio","Pct..alumni.who.donate", "Instructional.expenditure.per.student", "Graduation.rate")
+```
+
+```{r test-availability}
+#Check the missing values:
+ACTorSAT.na <- us %>% filter(Average.ACT.score == "*" | `Average Combined SAT score` == "*") %>% nrow()
+ACTorSAT.na
+
+avrgSAT.avrgACT.na <- us %>% filter(`Average Combined SAT score` == "*" & Average.ACT.score == "*") %>% nrow()
+avrgSAT.avrgACT.na
+#800 rows missing at least 1, only 300 missing both => ~500 missing only 1
+#Want to check cor of avrg test scores for available obs before seeing if I can combinethem
+us.full.tests <- us[us$`Average Combined SAT score` != "*" & us$Average.ACT.score != "*",]
+#dim(us.full.tests)
+
+test.corr <- cor(as.numeric(us.full.tests$`Average Combined SAT score`), as.numeric(us.full.tests$Average.ACT.score))
+test.corr
+#Very high cor, makes sense to combine
+```
+
+## Recovered-data checks
+
+The 2021-04-21 Internet Archive CMU snapshot has 1,302 rows and 35 fields.
+Its archive digest and all visible sample observations match; the original import
+leaves 1,301 rows. Missingness and correlations below match saved notebook cells.
+See `data/README.md` for the checksum and provenance.
+
+```{r recovered-data-checks}
+stopifnot(nrow(us) == 1301L, ncol(us) == 35L,
+          identical(us[[1]][1:6], c(1063L,1065L,11462L,1002L,1003L,1004L)),
+          ACTorSAT.na == 814L, avrgSAT.avrgACT.na == 297L,
+          abs(test.corr - 0.9075695) < 5e-8)
+```
+
+## Feature engineering
+
+SAT and ACT summaries were strongly correlated among schools reporting both
+(saved average-score correlation: 0.9075695). Combining available tests retained
+schools that reported only one test. The report describes averaging standardized
+average scores, but the original implementation below **sums** them when both
+are available. Both missing yields NA; one available yields that score.
+
+```{r average-test-score}
+#new dataset initialize
+us.data.adj <- us
+
+#First replace * with na and convert columns to numeric.
+us.data.adj$`Average Combined SAT score` <- as.numeric(replace(us.data.adj$`Average Combined SAT score`,
+                                                               us.data.adj$`Average Combined SAT score` == "*", NA))
+us.data.adj$Average.ACT.score <- as.numeric(replace(us.data.adj$Average.ACT.score, us.data.adj$Average.ACT.score == "*", NA))
+
+
+#Get avrg and sd for each column using available data
+avrg.SAT.mean <- mean(us.data.adj$`Average Combined SAT score`, na.rm = TRUE)
+avrg.SAT.sd <- sd(us.data.adj$`Average Combined SAT score`, na.rm = TRUE)
+
+avrg.ACT.mean <- mean(us.data.adj$Average.ACT.score, na.rm = TRUE)
+avrg.ACT.sd <- sd(us.data.adj$Average.ACT.score, na.rm = TRUE)
+
+#Scale col's
+us.data.adj$`Average Combined SAT score` <- scale(us.data.adj$`Average Combined SAT score`, center = avrg.SAT.mean, scale = avrg.SAT.sd)
+us.data.adj$Average.ACT.score <- scale(us.data.adj$Average.ACT.score, center = avrg.ACT.mean, scale = avrg.ACT.sd)
+
+#Combine
+obs = length(us.data.adj$Average.ACT.score)
+test.score = rep(0,obs)
+
+for (i in 1:obs){
+  #check if both are na
+  if (is.na(us.data.adj$`Average Combined SAT score`[i]) & is.na(us.data.adj$Average.ACT.score[i])) {
+    test.score[i] <- NA
+  }
+  #Check if both have value - get avrg
+  else if (!is.na(us.data.adj$`Average Combined SAT score`[i]) & !is.na(us.data.adj$Average.ACT.score[i])) {
+    test.score[i] <- (us.data.adj$`Average Combined SAT score`[i] + us.data.adj$Average.ACT.score[i])
+  }
+  #if only 1 na
+  else {
+    test.score[i] <- max(us.data.adj$`Average Combined SAT score`[i], us.data.adj$Average.ACT.score[i], na.rm = TRUE)
+  }
+}
+
+us.data.adj$test.score <- test.score
+```
+
+The original checks asserted matching quartile availability. These checks are
+ineffective: `is.na(is.na(x))` is always false, and `*` has not yet been converted
+to NA. They remain visible for the audit.
+
+```{r quartile-availability}
+#Create bool vectors that check if third quart has value for each first quart value and vice verse
+math.quart.check <- (is.na(us.data.adj$`First quartile - Math SAT`) | !is.na(is.na(us.data.adj$`Third quartile - Math SAT`)))  &
+                    (!is.na(us.data.adj$`First quartile - Math SAT`) | is.na(is.na(us.data.adj$`Third quartile - Math SAT`)))
+verb.quart.check <- (is.na(us.data.adj$`First quartile - Verbal SAT`) | !is.na(is.na(us.data.adj$`Third quartile - Verbal SAT`)))  &
+                    (!is.na(us.data.adj$`First quartile - Verbal SAT`) | is.na(is.na(us.data.adj$`Third quartile - Verbal SAT`)))
+act.quart.check <- (is.na(us.data.adj$`First quartile - ACT`) | !is.na(is.na(us.data.adj$`Third quartile - ACT`)))  &
+                    (!is.na(us.data.adj$`First quartile - ACT`) | is.na(is.na(us.data.adj$`Third quartile - ACT`)))
+#verb.quart.check
+all(verb.quart.check)
+all(math.quart.check)
+all(act.quart.check)
+#All third quartiles have a corresponding first quartile
+
+#Next lets check if all rows w math quarts have english quartiles and vice versa
+sat.quart.check <- (is.na(us.data.adj$`First quartile - Math SAT`) | !is.na(is.na(us.data.adj$`Third quartile - Verbal SAT`)))  &
+                    (!is.na(us.data.adj$`First quartile - Verbal SAT`) | is.na(is.na(us.data.adj$`Third quartile - Math SAT`)))
+all(sat.quart.check)
+#We see all match so we can add the verbal and math scores together
+
+#Now we can check how many col's are missing quartiles for one of the tests vs both
+OneTestquart.na <- us %>% filter(`First quartile - ACT` == "*" | `First quartile - Verbal SAT` == "*") %>% nrow()
+OneTestquart.na
+
+twoTestQuart.na <- us %>% filter(`First quartile - ACT` == "*" & `First quartile - Verbal SAT`== "*") %>% nrow()
+twoTestQuart.na
+```
+
+Math and verbal SAT quartiles are added, then standardized using the means and
+standard deviations of the average test scores. SAT and ACT quartiles are
+averaged where both are available; their difference is the engineered test range.
+This preserves a common scale within each test, but the sum of marginal
+quartiles is only a proxy for the quartile of a sum. The original ACT first-quartile
+conversion references a nonexistent `ACT` column; numeric coercion produces NAs
+with a warning rather than explicitly replacing its asterisks.
+
+```{r quartile-features}
+
+
+#First convert to numeric
+us.data.adj$`First quartile - Math SAT` <- as.numeric(replace(us.data.adj$`First quartile - Math SAT`,
+                                                               us.data.adj$`First quartile - Math SAT` == "*", NA))
+us.data.adj$`Third quartile - Math SAT` <- as.numeric(replace(us.data.adj$`Third quartile - Math SAT`,
+                                                               us.data.adj$`Third quartile - Math SAT` == "*", NA))
+us.data.adj$`First quartile - Verbal SAT` <- as.numeric(replace(us.data.adj$`First quartile - Verbal SAT`,
+                                                               us.data.adj$`First quartile - Verbal SAT` == "*", NA))
+us.data.adj$`Third quartile - Verbal SAT` <- as.numeric(replace(us.data.adj$`Third quartile - Verbal SAT`,
+                                                               us.data.adj$`Third quartile - Verbal SAT` == "*", NA))
+us.data.adj$`First quartile - ACT` <- as.numeric(replace(us.data.adj$`First quartile - ACT`,
+                                                               us.data.adj$`ACT` == "*", NA))
+us.data.adj$`Third quartile - ACT` <- as.numeric(replace(us.data.adj$`Third quartile - ACT`,
+                                                               us.data.adj$`Third quartile - ACT` == "*", NA))
+
+
+#Get SAT interquartile range
+SAT.1q <- us.data.adj$`First quartile - Math SAT` + us.data.adj$`First quartile - Verbal SAT`
+SAT.3q <- us.data.adj$`Third quartile - Math SAT` + us.data.adj$`Third quartile - Verbal SAT`
+#Check correlation to see if logical to combine
+cor(SAT.1q, us.data.adj$`First quartile - ACT`, use = "complete.obs")
+cor(SAT.3q, us.data.adj$`Third quartile - ACT`, use = "complete.obs")
+#We see correlation is very high
+
+#Scale according to test-statistics calculated from average test scores, this way we can also compute a metric for the interquartile range of the test scores - used in my final model
+SAT.1q <- scale(SAT.1q, center = avrg.SAT.mean, scale = avrg.SAT.sd)
+SAT.3q <- scale(SAT.3q, center = avrg.SAT.mean, scale = avrg.SAT.sd)
+ACT.1q <- scale(us.data.adj$`First quartile - ACT`, center = avrg.ACT.mean, scale = avrg.ACT.sd)
+ACT.3q <- scale(us.data.adj$`Third quartile - ACT`, center = avrg.ACT.mean, scale = avrg.ACT.sd)
+
+
+#Intitialize test vectors
+obs <- length(us.data.adj$`First quartile - Math SAT`)
+test.1q <- rep(0, obs)
+test.3q <- rep(0, obs)
+
+for (i in 1:obs) {
+  #check if both are na - if value is in 1q than it is in 3q
+  if (is.na(SAT.1q[i]) & is.na(ACT.1q[i])) {
+    test.1q[i] <- NA
+    test.3q[i] <- NA
+  }
+  #Check if both have value - get avrg
+  else if (!is.na(SAT.1q[i]) & !is.na(ACT.1q[i])) {
+    test.1q[i] <- (SAT.1q[i] + ACT.1q[i])/2
+    test.3q[i] <- (SAT.3q[i] + ACT.3q[i])/2
+
+  }
+  #if only 1 NA
+  else {
+    test.1q[i] <- max(SAT.1q[i], ACT.1q[i], na.rm = TRUE)
+    test.3q[i] <- max(SAT.3q[i], ACT.3q[i], na.rm = TRUE)
+  }
+}
+
+#Add to Dataframe
+us.data.adj$test.1q <- test.1q
+us.data.adj$test.3q <- test.3q
+us.data.adj$test.quartile.range <- test.3q - test.1q
+```
+
+Acceptance proportion (`selectivity`) is accepted/applications; a larger value
+means **less** selective. Enrollment yield (`desireability`, original spelling)
+is enrolled/accepted. These are descriptive proxies, not direct measurements of
+institutional quality or student preferences.
+
+```{r admissions-features}
+#In this code chunk I will add the selectivity and desiribility variables, and also convert the other vars I need in my final model to numeric
+us.data.adj$Number.of.applications.received <- as.numeric(replace(us.data.adj$Number.of.applications.received,
+                                                               us.data.adj$Number.of.applications.received == "*", NA))
+us.data.adj$Number.of.applicants.accepted <- as.numeric(replace(us.data.adj$Number.of.applicants.accepted,
+                                                               us.data.adj$Number.of.applicants.accepted == "*", NA))
+us.data.adj$Number.of.new.students.enrolled <- as.numeric(replace(us.data.adj$Number.of.new.students.enrolled,
+                                                               us.data.adj$Number.of.new.students.enrolled == "*", NA))
+
+#Selectivity - % of apps accepted
+us.data.adj$selectivity <- us.data.adj$Number.of.applicants.accepted/us.data.adj$Number.of.applications.received
+#Desirability - % of acceptees who choose to enroll
+us.data.adj$desireability <- us.data.adj$Number.of.new.students.enrolled/us.data.adj$Number.of.applicants.accepted
+
+#Convert other data tyes to numeric
+us.data.adj$Pct..new.students.from.top.25..of.H.S..class <- as.numeric(replace(us.data.adj$Pct..new.students.from.top.25..of.H.S..class,
+                                                               us.data.adj$Pct..new.students.from.top.25..of.H.S..class == "*", NA))
+us.data.adj$Pct..new.students.from.top.10..of.H.S..class <- as.numeric(replace(us.data.adj$Pct..new.students.from.top.10..of.H.S..class,
+                                                               us.data.adj$Pct..new.students.from.top.10..of.H.S..class == "*", NA))
+us.data.adj$Graduation.rate <- as.numeric(replace(us.data.adj$Graduation.rate,
+                                                               us.data.adj$Graduation.rate == "*", NA))
+us.data.adj$Public.private.indicator <- as.factor(us.data.adj$Public.private.indicator)
+
+
+```
+
+## Initial random forest and Appendix A
+
+The initial complete-case cohort has 675 schools in the saved run. An 80/20
+random split uses seed 2020. Seven candidate `mtry` values use seed 9 inside each
+iteration; the selected value was 4. The original nine-predictor search stops at
+7, and the final forest inherits RNG state from that search. Do not reorder these
+chunks or add random calls when assessing historical reproduction.
+
+```{r initial-oob-search}
+#Initial dataset - all predictors
+set.seed(2020)
+us.academic <- us.data.adj[!is.na(us.data.adj$test.score)
+                &!is.na(us.data.adj$test.1q)
+                &!is.na(us.data.adj$selectivity)
+                &!is.na(us.data.adj$desireability) #~800 after these four
+                &!is.na(us.data.adj$Graduation.rate)  #~760 after this
+                &!is.na(us.data.adj$Pct..new.students.from.top.10..of.H.S..class) #676
+                &!is.na(us.data.adj$Pct..new.students.from.top.25..of.H.S..class)
+                ,]
+
+
+dim(us.academic)
+
+#Get indices for train, validation, and test set
+train.index <- sample(1:nrow(us.academic), floor(nrow(us.academic) * 0.8))
+#valid.index <- sample(train.index, floor(length(nrow) * 0.8))
+
+#Define datasets train and test
+us.academic.train <- us.academic[train.index,]
+us.academic.test <- us.academic[-train.index,]
+
+#Use OOB error for parameter selection
+oob.error <- rep(0,7)
+for (i in 1:7) {
+  set.seed(9)
+  #Since we are exploring sensitivity to changes in mtry, we set seed inside the loop
+  #This way, changes in OOB are only due to mtry differences, and not randomness of model
+
+  #Create model for each m-value, importance = False so it will run faster
+  train.rf <- randomForest(Public.private.indicator ~
+                             test.score +
+                            test.1q +
+                             test.3q +
+                             test.quartile.range +
+                             selectivity +
+                             desireability +
+                             Graduation.rate +
+                             Pct..new.students.from.top.10..of.H.S..class +
+                             Pct..new.students.from.top.25..of.H.S..class, data = us.academic.train, mtry = i, importance = FALSE)
+
+  #^^Access last row for cumulitive errors in error matrix, and OOB column to record OOB error
+  oob.error[i] <- train.rf$err.rate[train.rf$ntree, "OOB"]
+}
+print(which.min(oob.error))
+oob.error
+```
+
+```{r initial-model-importance}
+#Appendix A: initial model, mtry = 4
+train.rf.final <- randomForest(Public.private.indicator ~
+                             test.score +
+                            test.1q +
+                             test.3q +
+                             test.quartile.range +
+                             selectivity +
+                             desireability +
+                             Graduation.rate +
+                             Pct..new.students.from.top.10..of.H.S..class +
+                             Pct..new.students.from.top.25..of.H.S..class, data = us.academic.train, mtry = 4, importance = TRUE)
+pred.rf <- predict(train.rf.final, us.academic.test)
+#pred.rf
+
+test.error <- mean(pred.rf != us.academic.test$Public.private.indicator)
+test.error
+
+importance(train.rf.final)
+initial_error <- test.error
+initial_importance <- importance(train.rf.final)
+initial_n <- c(total = nrow(us.academic), train = nrow(us.academic.train), test = nrow(us.academic.test))
+print(initial_n)
+
+```
+
+Variable importance and correlations informed a reduction to five predictors.
+The high-school top-10% and top-25% measures were correlated (saved correlation
+0.9014346); the latter had fewer missing values (202 versus 235). Importance is
+not a significance test, and correlated features can share importance.
+
+```{r feature-selection-diagnostics}
+#Check correlations to analyze predictors
+cor(us.academic$Pct..new.students.from.top.10..of.H.S..class, us.academic$Pct..new.students.from.top.25..of.H.S..class)
+cor(us.academic$test.quartile.range, us.academic$test.score)
+cor(us.academic$Graduation.rate, us.academic$test.score)
+cor(us.academic$selectivity, us.academic$test.score)
+cor(us.academic$desireability, us.academic$test.score)
+cor(us.academic$desireability, us.academic$selectivity)
+sum(is.na(us.data.adj$Pct..new.students.from.top.10..of.H.S..class))
+sum(is.na(us.data.adj$Pct..new.students.from.top.25..of.H.S..class))
+```
+
+## Reduced random forest
+
+The retained predictors are test quartile range, acceptance proportion, enrollment
+yield, graduation rate and percentage from the top 25% of high-school class.
+The eligible sample and split are rebuilt. The OOB search chooses `mtry = 3`
+(the saved search ties with 5; `which.min()` chooses the first). Test errors from
+the two different samples are not a controlled comparison.
+
+```{r reduced-oob-search}
+#Final model - Parameter selection
+set.seed(2020)
+us.academic <- us.data.adj[!is.na(us.data.adj$test.quartile.range)
+                &!is.na(us.data.adj$selectivity)
+                &!is.na(us.data.adj$desireability)
+                &!is.na(us.data.adj$Graduation.rate)
+                &!is.na(us.data.adj$Pct..new.students.from.top.25..of.H.S..class)
+                ,]
+
+train.index <- sample(1:nrow(us.academic), floor(nrow(us.academic) * 0.8))
+us.academic.train <- us.academic[train.index,]
+us.academic.test <- us.academic[-train.index,]
+
+oob.error <- rep(0,5)
+test.error <- rep(0,5)
+
+for (i in 1:5) {
+  set.seed(9)
+  #Since we are exploring sensitivity to changes in mtry, we set seed inside the loop
+  #This way, changes in OOB are only due to mtry differences, and not randomness of model
+
+  #Create model for each m-value, importance = False so it will run faster
+  train.rf <- randomForest(Public.private.indicator ~
+                             test.quartile.range +
+                             selectivity +
+                             desireability +
+                             Graduation.rate +
+                             Pct..new.students.from.top.25..of.H.S..class, data = us.academic.train, mtry = i, importance = FALSE)
+
+  #^^Access last row for cumulitive errors in error matrix, and OOB column to record OOB error
+  oob.error[i] <- train.rf$err.rate[train.rf$ntree, "OOB"]
+
+}
+oob.error
+print(which.min(oob.error))
+```
+
+```{r reduced-model-importance}
+#Final model
+train.rf.final <- randomForest(Public.private.indicator ~
+                             test.quartile.range +
+                             selectivity +
+                             desireability +
+                             Graduation.rate +
+                             Pct..new.students.from.top.25..of.H.S..class, data = us.academic.train, mtry = 3, importance = TRUE)
+
+pred.rf <- predict(train.rf.final, us.academic.test)
+test.error <- mean(pred.rf != us.academic.test$Public.private.indicator)
+test.error
+
+importance(train.rf.final)
+reduced_error <- test.error
+reduced_importance <- importance(train.rf.final)
+original_reduced_n <- c(total = nrow(us.academic), train = nrow(us.academic.train), test = nrow(us.academic.test))
+print(original_reduced_n)
+comparison <- data.frame(model = c("Initial", "Reduced"),
+                         saved_error = c(0.2148148, 0.1954023),
+                         fresh_error = c(initial_error, reduced_error))
+comparison$difference <- comparison$fresh_error - comparison$saved_error
+comparison
+
+```
+
+## Appendix B: five univariate density plots
+
+Class-specific kernel density estimates use the original Sheather–Jones width
+selection and plot limits. The report describes higher graduation rates and
+acceptance proportions, and lower enrollment yield, among private schools in
+this complete-case cohort. These are descriptive associations, not causal effects.
+The original x-axis limits use only public schools and can clip private-school
+support. All eligible schools, including test observations, appear in these
+post-fit descriptive plots.
+
+```{r univariate}
+#Density plots
+academic.vars <- us.academic[, c(4,19,35,39,40,41)]
+
+academic.public <- academic.vars[academic.vars$Public.private.indicator == 1, ]
+academic.private <- academic.vars[academic.vars$Public.private.indicator == 2, ]
+
+#Get densities and make plot
+#Iterate over ever column in the three two and plot their density
+pred.names <- c("% from top 25 of HS class", "Graduation Rate", "Interquartile Test Range", "Selectivity", "Desireability")
+
+for (i in seq(2,6)) {
+  #Get density for each class
+    d.1 = density(academic.public[, i], width = width.SJ(academic.public[, i]))
+    d.2 = density(academic.private[, i], width = width.SJ(academic.private[, i]))
+
+
+  #Get max y for plot axis
+  y.max <- max(c(d.1$y, d.2$y))
+
+  #Make plot frame
+  plot(x = range(academic.public[,i]), type = 'n', bty = "l",
+                 xlab = paste(pred.names[i-1]),
+                 ylab = "density",
+                 y = c(0, y.max),)
+  #Add density lines
+  lines(d.1, col = "blue")
+  lines(d.2, lty = 2, col = "red")
+
+    legend("topright", # Position of the legend in the plot
+         legend = c("Public", "Private"), # Labels
+         col = c("blue", "red"), # Colors of the lines
+         lty = c(1, 2), # Line types
+         cex = 0.8) # Size of the text in the legend
+}
+```
+
+## Appendices C–E and all ten bivariate plots
+
+The following code preserves all ten pairwise heatmaps. Appendix C corresponds
+to heatmap 8 (test range / acceptance proportion), D to heatmap 1 (top-25% /
+graduation rate), and E to heatmap 2 (top-25% / test range).
+
+**Do not interpret these as valid pointwise density differences.** The original
+`kde2d()` calls choose separate class-specific coordinate grids and subtract the
+resulting matrices by position. They require a common grid before interpretation.
+The report's claims that these surfaces establish increased private-school
+probability or significant interactions are therefore not endorsed here. Even a
+correct density difference is not a posterior class probability.
+
+```{r bivariate}
+#Heat maps density difference between private and public class
+for (i in 2:5) {
+  for (j in seq(1,6-i)) {
+    public.class <- kde2d(academic.public[,i],academic.public[,i+j])
+    private.class <- kde2d(academic.private[,i],academic.private[,i+j])
+    image(public.class$x, public.class$y, private.class$z-public.class$z, xlab=paste(pred.names[i-1]),
+        ylab=paste(pred.names[i+j-1]),
+        col=rev(heat.colors(12)),
+        main="(d) Difference in densities")
+  }
+}
+```
+
+## Original reproduction verified
+
+The fresh baseline reproduces **29/135 = 21.48148%** and
+**34/174 = 19.54023%**, both OOB-search vectors and all 56 saved importance
+entries to their displayed precision. The first cohort is 675 schools; the
+second is 869. The historical plots above are regenerated from the recovered
+source, including the intentionally defective grid subtraction. Their pixel
+rendering can differ from the notebook across graphics devices.
+
+```{r baseline-assertions}
+stopifnot(abs(initial_error - 29/135) < 1e-12,
+          abs(reduced_error - 34/174) < 1e-12,
+          identical(as.integer(initial_n), c(675L,540L,135L)),
+          identical(as.integer(original_reduced_n), c(869L,695L,174L)),
+          OneTestquart.na == 861L, twoTestQuart.na == 308L)
+```
+
+## Corrected comparison: protocol fixed before evaluation
+
+All six approved corrections are applied below: headerless import; available-score
+averaging; explicit missingness masks; training-only scaling; identical training
+and test schools for both forests; and common KDE grids. The ACT typo is removed
+by explicit numeric import. The full model searches all nine `mtry` values;
+final forests have explicit seed 9 and 500 trees. Lowest `mtry` breaks OOB ties.
+
+The common cohort requires the nine-feature model's observed inputs and a valid
+class. Both endpoints of a test's quartiles must be available to use that test's
+range. Availability rules are fixed before splitting and contain no fitted
+parameters. Seed 2020 creates one 80/20 split; preprocessing is fitted only to
+its training schools. Both feature sets are fixed from the historical analysis,
+not reselected using corrected test results. OOB tuning and importance use only
+training data. Test predictions are made only after both final models are fixed.
+
+This is a held-out test within the corrected workflow, **not an external,
+never-before-studied sample**: this dataset and the five-feature choice were
+already explored in the coursework. The comparison estimates feature reduction
+on the common complete-case population, not the benefit of expanding eligibility.
+
+Potentially invalid percentages are counted and retained transparently; no
+values are capped. SAT marginal-quartile sums remain labeled proxies, not exact
+quantiles of a combined score. These limitations require source clarification
+or new data, not an arbitrary numerical repair.
+
+```{r corrected-comparison}
+# Corrected analysis: cohort rules and feature definitions fixed before test use.
+raw <- read.csv(params$data_file, header = FALSE, na.strings = '*',
+                col.names = names(us), check.names = FALSE)
+stopifnot(ncol(raw) == 35L, !anyDuplicated(raw[[1]]))
+# Numeric columns are parsed once, before missingness checks.
+numeric_cols <- setdiff(seq_len(35), c(2, 3))
+raw[numeric_cols] <- lapply(raw[numeric_cols], as.numeric)
+raw$Public.private.indicator <- factor(raw$Public.private.indicator,
+                                      levels = c(1, 2), labels = c('Public', 'Private'))
+raw$sat_low <- raw[[9]] + raw[[11]]
+raw$sat_high <- raw[[10]] + raw[[12]]
+raw$act_low <- raw[[13]]
+raw$act_high <- raw[[14]]
+pair_missingness <- data.frame(
+  pair = c('Math SAT lower/upper', 'Verbal SAT lower/upper', 'ACT lower/upper',
+           'SAT lower math/verbal', 'SAT upper math/verbal'),
+  mismatches = c(sum(is.na(raw[[9]]) != is.na(raw[[10]])),
+                 sum(is.na(raw[[11]]) != is.na(raw[[12]])),
+                 sum(is.na(raw[[13]]) != is.na(raw[[14]])),
+                 sum(is.na(raw[[9]]) != is.na(raw[[11]])),
+                 sum(is.na(raw[[10]]) != is.na(raw[[12]]))))
+pair_missingness
+sat_pair <- is.finite(raw$sat_low) & is.finite(raw$sat_high)
+act_pair <- is.finite(raw$act_low) & is.finite(raw$act_high)
+# Use a test's quartiles only when BOTH endpoints are observed.
+raw$sat_low[!sat_pair] <- raw$sat_high[!sat_pair] <- NA_real_
+raw$act_low[!act_pair] <- raw$act_high[!act_pair] <- NA_real_
+safe_ratio <- function(a, b) ifelse(is.finite(a) & is.finite(b) & b > 0, a/b, NA_real_)
+raw$selectivity <- safe_ratio(raw[[16]], raw[[15]])
+raw$desireability <- safe_ratio(raw[[17]], raw[[16]])
+quality_flags <- c(
+  nonpositive_applications = sum(raw[[15]] <= 0, na.rm = TRUE),
+  nonpositive_accepted = sum(raw[[16]] <= 0, na.rm = TRUE),
+  reversed_sat_quartiles = sum(raw$sat_high < raw$sat_low, na.rm = TRUE),
+  reversed_act_quartiles = sum(raw$act_high < raw$act_low, na.rm = TRUE),
+  acceptance_above_one = sum(raw$selectivity > 1, na.rm = TRUE),
+  yield_above_one = sum(raw$desireability > 1, na.rm = TRUE),
+  graduation_outside_0_100 = sum(raw[[35]] < 0 | raw[[35]] > 100, na.rm = TRUE))
+quality_flags
+# No winsorization or silent repair of reported percentages.
+eligible <- (is.finite(raw[[7]]) | is.finite(raw[[8]])) &
+  (sat_pair | act_pair) & is.finite(raw$selectivity) & is.finite(raw$desireability) &
+  is.finite(raw[[18]]) & is.finite(raw[[19]]) & is.finite(raw[[35]]) &
+  !is.na(raw$Public.private.indicator)
+cohort <- raw[eligible, ]
+data.frame(class = levels(raw$Public.private.indicator),
+           available = as.integer(table(raw$Public.private.indicator)),
+           eligible = as.integer(table(cohort$Public.private.indicator)))
+set.seed(2020)
+corrected_train_index <- sample(seq_len(nrow(cohort)), floor(0.8*nrow(cohort)))
+train_raw <- cohort[corrected_train_index, ]
+test_raw <- cohort[-corrected_train_index, ]
+stopifnot(length(intersect(train_raw[[1]], test_raw[[1]])) == 0L)
+# Training-only parameters: never recomputed from test values.
+scaling <- data.frame(test = c('SAT', 'ACT'),
+                      mean = c(mean(train_raw[[7]], na.rm=TRUE), mean(train_raw[[8]], na.rm=TRUE)),
+                      sd = c(sd(train_raw[[7]], na.rm=TRUE), sd(train_raw[[8]], na.rm=TRUE)))
+stopifnot(all(is.finite(as.matrix(scaling[,c('mean','sd')]))), all(scaling$sd > 0))
+available_mean <- function(a, b) {
+  ans <- rowMeans(cbind(a, b), na.rm = TRUE)
+  ans[is.nan(ans)] <- NA_real_
+  ans
+}
+engineer <- function(d, scaling) {
+  sat <- function(x) (x-scaling$mean[1])/scaling$sd[1]
+  act <- function(x) (x-scaling$mean[2])/scaling$sd[2]
+  d$test.score <- available_mean(sat(d[[7]]), act(d[[8]]))
+  d$test.1q <- available_mean(sat(d$sat_low), act(d$act_low))
+  d$test.3q <- available_mean(sat(d$sat_high), act(d$act_high))
+  d$test.quartile.range <- d$test.3q-d$test.1q
+  d
+}
+corrected_train <- engineer(train_raw, scaling)
+corrected_test <- engineer(test_raw, scaling)
+full_features <- c('test.score', 'test.1q', 'test.3q', 'test.quartile.range',
+                   'selectivity', 'desireability', 'Graduation.rate',
+                   'Pct..new.students.from.top.10..of.H.S..class',
+                   'Pct..new.students.from.top.25..of.H.S..class')
+# The historical five-feature set is fixed in advance, not chosen from test results.
+reduced_features <- c('test.quartile.range', 'selectivity', 'desireability',
+                     'Graduation.rate', 'Pct..new.students.from.top.25..of.H.S..class')
+stopifnot(all(is.finite(as.matrix(corrected_train[,full_features]))),
+          all(is.finite(as.matrix(corrected_test[,full_features]))))
+scaling
+sample_sizes <- data.frame(model = c('Corrected full', 'Corrected reduced'),
+                           train = nrow(corrected_train), test = nrow(corrected_test))
+sample_sizes
+# OOB tuning only; no test predictions until BOTH model fits are fixed.
+fit_corrected <- function(features) {
+  errors <- vapply(seq_along(features), function(m) {
+    set.seed(9)
+    f <- randomForest(x=corrected_train[,features], y=corrected_train$Public.private.indicator,
+                      mtry=m, ntree=500, importance=FALSE)
+    unname(tail(f$err.rate[,'OOB'],1))
+  }, numeric(1))
+  best <- which.min(errors)
+  set.seed(9)  # Explicit final-fit seed, independent of tuning-loop RNG state.
+  model <- randomForest(x=corrected_train[,features], y=corrected_train$Public.private.indicator,
+                        mtry=best, ntree=500, importance=TRUE)
+  list(model=model, features=features, mtry=best, tuning=errors)
+}
+corrected_full <- fit_corrected(full_features)
+corrected_reduced <- fit_corrected(reduced_features)
+data.frame(mtry=seq_along(corrected_full$tuning), OOB=corrected_full$tuning)
+data.frame(mtry=seq_along(corrected_reduced$tuning), OOB=corrected_reduced$tuning)
+importance(corrected_full$model)
+importance(corrected_reduced$model)
+# Locked evaluation: one common set of schools, two prespecified models.
+pred_full <- predict(corrected_full$model, corrected_test[,full_features])
+pred_reduced <- predict(corrected_reduced$model, corrected_test[,reduced_features])
+truth <- corrected_test$Public.private.indicator
+evaluate <- function(pred) {
+  wrong <- sum(pred != truth)
+  ci <- binom.test(wrong,length(truth))$conf.int
+  c(errors=wrong, error=wrong/length(truth), lower=ci[1], upper=ci[2],
+    public_error=mean(pred[truth=='Public']!='Public'),
+    private_error=mean(pred[truth=='Private']!='Private'))
+}
+corrected_metrics <- rbind(full=evaluate(pred_full), reduced=evaluate(pred_reduced))
+corrected_metrics
+table(actual=truth, predicted=pred_full)
+table(actual=truth, predicted=pred_reduced)
+majority_class <- names(which.max(table(corrected_train$Public.private.indicator)))
+majority_error <- mean(truth != majority_class)
+majority_error
+# Paired errors show whether an apparent difference is supported on these schools.
+paired_errors <- table(full_wrong=pred_full != truth, reduced_wrong=pred_reduced != truth)
+paired_errors
+b <- sum(pred_full == truth & pred_reduced != truth)
+c <- sum(pred_full != truth & pred_reduced == truth)
+paired_p <- if (b+c>0) binom.test(b,b+c,p=0.5)$p.value else 1
+paired_p
+comparison <- data.frame(
+  model=c('Original full','Original reduced','Corrected full','Corrected reduced'),
+  train=c(initial_n['train'], original_reduced_n['train'], rep(nrow(corrected_train),2)),
+  test=c(initial_n['test'], original_reduced_n['test'], rep(nrow(corrected_test),2)),
+  mtry=c(4,3,corrected_full$mtry,corrected_reduced$mtry),
+  error=c(initial_error,reduced_error,corrected_metrics[,'error']))
+comparison
+
+```
+
+The error intervals are exact binomial intervals conditional on this one fitted
+split; they do not capture model-selection variability. The paired error table
+and exact discordance test compare the two models on the same schools. Do not
+interpret changes from the original errors as isolated effects of a single fix:
+import, sample, preprocessing and RNG protocol have changed together.
+
+On this fixed split, the corrected full forest makes **27/136 errors (19.85%)**
+and the reduced forest **30/136 (22.06%)**; both use 540 training schools and
+`mtry = 2`. Their 95% binomial intervals are 13.51–27.55% and 15.41–29.97%.
+The majority-class baseline is 35.29%. The paired exact test gives p = 0.629:
+there is no persuasive evidence here that either feature set has lower error.
+The earlier claim that reducing features improves performance is not supported
+by this common-sample comparison. Graduation rate remains the largest overall
+permutation-importance feature in both corrected forests.
+
+The raw file contains three enrollment yields above one and one graduation
+rate above 100%; those values are flagged, not silently changed. All five
+quartile-availability checks now genuinely pass (zero mismatches).
+
+## Corrected Appendix B: training-only univariate densities
+
+The five retained features are shown using training schools only. Each plot uses
+a shared pooled Sheather–Jones bandwidth and common evaluation limits, expanded
+by three bandwidths. This prevents clipping private-school support and makes
+smoothing comparable. Gaussian kernels still have boundary bias for bounded
+ratios and percentages; these plots remain descriptive.
+
+```{r corrected-density, fig.path='results/figures/'}
+plot_features <- c('Pct..new.students.from.top.25..of.H.S..class', 'Graduation.rate',
+                   'test.quartile.range', 'selectivity', 'desireability')
+plot_labels <- c('Top 25% of high-school class (%)', 'Graduation rate (%)',
+                 'Test quartile-range proxy', 'Acceptance proportion', 'Enrollment yield')
+is_public <- corrected_train$Public.private.indicator == 'Public'
+for (i in seq_along(plot_features)) {
+  x <- corrected_train[[plot_features[i]]]
+  bandwidth <- bw.SJ(x)
+  limits <- range(x) + c(-3,3)*bandwidth
+  public_density <- density(x[is_public], bw=bandwidth, from=limits[1], to=limits[2])
+  private_density <- density(x[!is_public], bw=bandwidth, from=limits[1], to=limits[2])
+  plot(public_density, xlim=limits, ylim=range(c(0,public_density$y,private_density$y)),
+       main='Corrected: training schools', xlab=plot_labels[i], col='#2166AC', lwd=2)
+  lines(private_density, col='#B2182B', lty=2, lwd=2)
+  legend('topright', c('Public','Private'), col=c('#2166AC','#B2182B'), lty=c(1,2), bty='n')
+}
+```
+
+## Corrected Appendices C–E: common-grid bivariate KDE
+
+Every pair uses identical pooled training limits, a 100-by-100 grid and the
+same bandwidth vector for both classes. A diagonal two-dimensional normal-reference
+rule uses robust pooled marginal scales `min(sd, IQR/1.349)` and effective sample
+size equal to the smaller class size: `h = scale * n_min^(-1/6)`. The exponent is
+for two dimensions, rather than the univariate `-1/5` rule. Shared smoothing
+makes differences easier to compare and avoids undersmoothing the smaller class.
+This is a transparent reference choice, not a claimed optimal bandwidth.
+
+MASS's width convention requires passing `4*h` to `kde2d`; the actual Gaussian
+standard deviations are `h`. Limits include three bandwidths beyond pooled
+ranges. Blue means higher public density, red higher private density, and white
+zero; each plot has a symmetric numerical color key. Colors are densities, not
+class probabilities. See the [MASS documentation](https://stat.ethz.ch/R-manual/R-devel/library/MASS/html/kde2d.html).
+
+The sensitivity table compares signs after bandwidth multipliers 0.75 and 1.5
+on the same grid, restricted to cells with baseline absolute difference above
+5% of its maximum. It is a smoothing diagnostic, not an inferential test.
+
+```{r corrected-bivariate, fig.path='results/figures/'}
+pair_indices <- combn(seq_along(plot_features), 2)
+kde_diagnostics <- list()
+for (k in seq_len(ncol(pair_indices))) {
+  ij <- pair_indices[,k]
+  xy <- corrected_train[,plot_features[ij]]
+  scales <- vapply(xy, function(x) min(sd(x), IQR(x)/1.349), numeric(1))
+  stopifnot(all(scales > 0))
+  h <- scales * min(table(corrected_train$Public.private.indicator))^(-1/6)
+  limits <- c(range(xy[[1]]) + c(-3,3)*h[1], range(xy[[2]]) + c(-3,3)*h[2])
+  estimate <- function(multiplier) {
+    p <- kde2d(xy[[1]][is_public], xy[[2]][is_public], h=4*h*multiplier, n=100, lims=limits)
+    q <- kde2d(xy[[1]][!is_public], xy[[2]][!is_public], h=4*h*multiplier, n=100, lims=limits)
+    stopifnot(identical(p$x,q$x), identical(p$y,q$y))
+    list(x=p$x, y=p$y, z=q$z-p$z)
+  }
+  surface <- estimate(1)
+  extent <- max(abs(surface$z))
+  stopifnot(is.finite(extent), extent > 0)
+  filled.contour(surface$x, surface$y, surface$z,
+                 levels=seq(-extent,extent,length.out=41),
+                 color.palette=colorRampPalette(c('#2166AC','white','#B2182B')),
+                 xlab=plot_labels[ij[1]], ylab=plot_labels[ij[2]],
+                 main='Corrected: private minus public density',
+                 key.title=title(main='Density',cex.main=0.8))
+  mask <- abs(surface$z) > 0.05*extent
+  agreement <- vapply(c(0.75,1.5), function(m) {
+    other <- estimate(m)
+    mean(sign(surface$z[mask]) == sign(other$z[mask]))
+  }, numeric(1))
+  kde_diagnostics[[k]] <- data.frame(pair=k, x=plot_features[ij[1]], y=plot_features[ij[2]],
+                                    h_x=h[1],h_y=h[2],
+                                    sign_agreement_075=agreement[1],sign_agreement_150=agreement[2])
+}
+kde_diagnostics <- do.call(rbind,kde_diagnostics)
+knitr::kable(kde_diagnostics, digits=4, row.names=FALSE)
+```
+
+The pair ordering remains unchanged: Appendix C = pair 8, D = pair 1,
+E = pair 2. All ten corrected pairs are retained. No formal interaction,
+causal, or posterior-probability claims are made from the surfaces.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
